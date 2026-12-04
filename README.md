@@ -1,29 +1,27 @@
-# flyrank-capstone-metering-billing
-    # Usage Metering & Billing Engine
+# Usage Metering & Billing Engine
 
-A backend service that answers three questions every SaaS must answer: **how much has this tenant used, what does it cost, and have they hit their plan limit?** It meters API calls and AI tokens, enforces monthly quotas, calculates cost in integer micro-units, and keeps plans in sync with Stripe (test mode) through signature-verified, idempotent webhooks.
+A backend service that answers three questions every SaaS must answer: **how much has this tenant used, what does it cost, and have they hit their plan limit?** It meters API calls and AI tokens, enforces monthly quotas, calculates cost in integer micro-units, and keeps plans in sync with Stripe (test mode) through signature-verified, idempotent webhooks. A nightly background job reconciles the database against Stripe to catch missed webhooks.
 
 Stack: Node.js 22, TypeScript (strict), Express, PostgreSQL 16 (Docker), zod, Stripe test mode, Vitest.
 
 ## Architecture
 
 ```
-                        ┌──────────────────────────────────────────┐
-Client ── POST /generate ─▶ routes ─▶ MeterService                  │
-         (X-Tenant-Id,     (zod)      1. lock tenant row            │
-          Idempotency-Key)            2. idempotency lookup         │
-                                      3. quota check (QuotaService) │
-                                      4. cost (pricing.ts)          │
-                                      5. insert usage_event, commit │
-                                                  │                  │
-Client ── GET /usage ───────▶ UsageService ──▶ rollup(usage_events)  │
-                                                  ▼                  │
-Client ── POST /billing/checkout ▶ BillingService ▶ Stripe Checkout  │
-                                                  PostgreSQL         │
-Stripe ── POST /webhooks/stripe ▶ raw body ─▶ verify signature       │
-         (signed)                  ─▶ dedup (stripe_events)          │
-                                   ─▶ update tenant plan/status      │
-                        └──────────────────────────────────────────┘
+Client ── POST /generate ──▶ routes ─▶ MeterService
+         (X-Tenant-Id,        (zod)     1. lock tenant row
+          Idempotency-Key)              2. idempotency lookup
+                                        3. quota check
+                                        4. cost (pricing.ts)
+                                        5. insert usage_event, commit
+Client ── GET /usage ──────▶ UsageService ─▶ rollup(usage_events)
+Client ── POST /billing/checkout ─▶ BillingService ─▶ Stripe Checkout
+
+Stripe ── POST /webhooks/stripe ─▶ raw body ─▶ verify signature
+         (signed)                  ─▶ dedup (stripe_events)
+                                   ─▶ update tenant plan/status
+
+Worker (nightly) ─▶ ReconcileJob ─▶ list Stripe subscriptions (retry + backoff)
+                                  ─▶ fix tenant drift ─▶ job_runs row, alert on failure
 ```
 
 Layers (each talks only to the one below it):
@@ -33,7 +31,8 @@ Layers (each talks only to the one below it):
 | HTTP | `src/http/` | Parses and validates requests, maps domain errors to status codes. No SQL, no business rules. |
 | Logic | `src/services/` | Idempotency, quota, billing and webhook rules. No Express, no raw SQL. |
 | Data | `src/repositories/` | SQL only. |
-| Domain | `src/domain/` | Pure types, errors, pricing, period helpers. |
+| Domain | `src/domain/` | Pure types, errors, pricing, period and plan-mapping helpers. |
+| Background | `src/background/` | Nightly reconciliation job, retry, alert, scheduler. |
 
 ## Setup
 
@@ -60,6 +59,8 @@ npm test                      # needs Postgres up
 | `STRIPE_SECRET_KEY` | Stripe dashboard, Developers, API keys (`sk_test_...`). Live keys are rejected at boot. |
 | `STRIPE_PRO_PRICE_ID` | Create a `Pro` product with a recurring $29.00/month price. Copy the `price_...` id (not `prod_...`). |
 | `STRIPE_WEBHOOK_SECRET` | Printed by `stripe listen` (`whsec_...`). |
+| `ALERT_WEBHOOK_URL` | Optional. Slack/Discord webhook for job-failure alerts. Blank means console only. |
+| `RECONCILE_HOUR_UTC` | Optional. Hour of the nightly reconcile run. Default `2`. |
 | `PORT`, `APP_BASE_URL` | Defaults: `8000` and `http://localhost:8000`. |
 
 The demo tenant is `00000000-0000-4000-8000-000000000001` (Free plan).
@@ -72,6 +73,13 @@ stripe listen --events checkout.session.completed,customer.subscription.updated,
 ```
 
 Copy the printed `whsec_...` into `.env` and restart the server. Pay with test card `4242 4242 4242 4242`, any future expiry, any CVC.
+
+### Background job
+
+```bash
+npm run reconcile   # run the reconciliation once, now
+npm run worker      # long-running: runs nightly at RECONCILE_HOUR_UTC
+```
 
 ## API
 
@@ -173,9 +181,18 @@ All money is an integer in micro-units (1 USD = 1,000,000 micros), calculated in
 
 Webhooks verify the signature on the raw body (forged returns 400 and changes nothing), then insert the event id into `stripe_events` in the same transaction as the update. A replayed event is acknowledged with 200 and ignored.
 
+### Reconciliation job
+
+Webhooks can be missed (server down, network). Once a night the job lists all Stripe subscriptions and compares them with each tenant that has a `stripe_customer_id`, using the mapping above. Any tenant whose plan or status differs is corrected and logged as `drift fixed`.
+
+- **Retries:** Stripe connection, rate-limit and 5xx errors are retried with exponential backoff (1s, 2s, 4s, up to 4 attempts). Auth errors are not retried.
+- **Single runner:** a Postgres advisory lock prevents two workers running at once.
+- **History:** every run writes a `job_runs` row (`running`, `succeeded` or `failed`, tenants checked, drift fixed, error).
+- **Alert:** on failure the job logs `JOB ALERT` and, if `ALERT_WEBHOOK_URL` is set, posts to it.
+
 ## Data model
 
-Migrations live in `migrations/` and are applied by `npm run migrate`, which records applied files in `schema_migrations` and is safe to rerun. Tables: `plans`, `tenants`, `subscriptions`, `usage_events` (indexed on `(tenant_id, type, occurred_at)`), `stripe_events`. Every usage row carries a `tenant_id`, and all queries filter on it.
+Migrations live in `migrations/` and are applied by `npm run migrate`, which records applied files in `schema_migrations` and is safe to rerun. Tables: `plans`, `tenants`, `subscriptions`, `usage_events` (indexed on `(tenant_id, type, occurred_at)`), `stripe_events`, `job_runs`. Every usage row carries a `tenant_id`, and all queries filter on it.
 
 ## Testing
 
@@ -183,7 +200,7 @@ Migrations live in `migrations/` and are applied by `npm run migrate`, which rec
 npm test
 ```
 
-Vitest runs against the real Postgres, with no mocks. Each test creates its own tenant on a `test_tiny` plan (limit 3) and cleans up, so `free` and `pro` are never modified. Covered: idempotent replay, key reuse, concurrent retries, boundary and replay at the boundary, concurrent requests at 2 of 3, 402 and 429 over HTTP, token cost (19,000 micros), pricing rules and rounding. Proofs for each requirement are in `EVIDENCE.md`.
+Vitest runs against the real Postgres, with no mocks of the database. Each test creates its own tenant on a `test_tiny` plan (limit 3) and cleans up, so `free` and `pro` are never modified. Covered: idempotent replay, key reuse, concurrent retries, boundary and replay at the boundary, concurrent requests at 2 of 3, 402 and 429 over HTTP, token cost (19,000 micros), pricing rules and rounding, reconcile drift repair in both directions, failed-run recording and alerting, retry behavior, and scheduling. Proofs for each requirement are in `EVIDENCE.md`.
 
 ## Project layout
 
@@ -192,10 +209,11 @@ src/
   config.ts              env validation (zod); rejects non-test Stripe keys
   server.ts              wires dependencies and listens
   db/                    pool, migrate, seed
-  domain/                types, errors, pricing, period, subscription mapping
+  domain/                types, errors, pricing, period, subscription mapping, reconcile rule
   repositories/          SQL only
   services/              meter, quota, usage, billing, webhook
   http/                  app factory, routes, schemas, error handler
+  background/            reconcile job, retry, alert, scheduler, worker
   test/helpers.ts        test fixtures
 migrations/              SQL schema
 ```
@@ -204,10 +222,16 @@ migrations/              SQL schema
 
 - **Tenant identity is trusted from `X-Tenant-Id`.** There is no authentication. Production would derive the tenant from an API key.
 - **Out-of-order Stripe events** can overwrite newer state. A `last_event_created` column and a skip-if-older check would fix it.
-- **One subscription per tenant is assumed.** Paying twice creates two, and cancelling one downgrades the tenant.
+- **One subscription per tenant is assumed.** Paying twice creates two subscriptions; the reconcile job keeps the tenant on Pro while any is active.
+- **Reconciliation repairs `tenants` only**, not the `subscriptions` mirror table.
 - **AI tokens are simulated.** No model is called.
 - **No invoicing, proration or overage billing.**
-- **No background reconciliation job yet** (see Roadmap).
 - **Single currency (USD)** and a single price version (`PRICING_V1`).
 
+## Roadmap
 
+Overage billing, usage alerts at 80% and 100% of quota, and a `last_event_created` guard for out-of-order webhooks.
+
+## Security
+
+Secrets live only in `.env`, which is git-ignored. `.env.example` holds placeholders. `config.ts` refuses any Stripe key that does not start with `sk_test_`. Logs record ids, event types and outcomes, never keys, signatures or customer data.
