@@ -147,7 +147,14 @@ JOB ALERT {
 reconcile failed: Invalid API Key provided: sk_test_***alid
 exit code: 1
 ```
-Failed run recorded: <PASTE output of `SELECT job, status, left(error, 60) AS error FROM job_runs ORDER BY started_at DESC LIMIT 3`>
+Failed run recorded: 
+```
+       job        |  status   |                   error
+------------------+-----------+-------------------------------------------
+ stripe-reconcile | failed    | Invalid API Key provided: sk_test_***alid
+ stripe-reconcile | succeeded |
+(2 rows)
+```
 
 ### 5c. Automated
 `reconcile.test.ts`: `deriveTenantState` precedence, missed deleted webhook (Pro to Free), missed checkout webhook (Free to Pro), already in sync (no-op), other prices ignored, failed run recorded and alert sent, `withRetry` (retries then succeeds, no retry on fatal, stops at limit), `msUntilNext`.
