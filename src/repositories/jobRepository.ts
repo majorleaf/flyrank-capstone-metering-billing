@@ -31,18 +31,17 @@ export async function startRun(client: PoolClient, job: string): Promise<string>
 }
 
 export async function finishRun(
-    client: PoolClient,
-    id: string,
-    r: { status: "succeeded" | "failed"; checked: number; driftFixed: number; error: string | null },
+  client: PoolClient,
+  id: string,
+  r: { status: "succeeded" | "failed"; checked: number; driftFixed: number; error: string | null },
 ): Promise<void> {
-    await client.query(
-        `UPDATE job_runs
-           SET status = $2, checked = $3, drift_fixed = $4, error = $5, finished_at = now()
-           WHERE id = $1`,
-        [id, r.status, r.checked, r.driftFixed, r.checked, r.error],
-    );
+  await client.query(
+    `UPDATE job_runs
+        SET status = $2, checked = $3, drift_fixed = $4, error = $5, finished_at = now()
+      WHERE id = $1`,
+    [id, r.status, r.checked, r.driftFixed, r.error],
+  );
 }
-
 export async function listStripeTenants(
     client: PoolClient,
     customerIds: readonly string[] | null,

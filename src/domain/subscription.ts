@@ -20,3 +20,4 @@ export function mapSubscriptionStatus(status: Stripe.Subscription.Status): Tenan
       return null; // incomplete, paused: no change
   }
 }
+
