@@ -48,15 +48,18 @@ next call     -> HTTP/1.1 429 Too Many Requests, Retry-After: 1267351
 
 Automated: `allows the call that lands on the limit, rejects the next`, `a replay at the boundary returns the original success`, `two concurrent requests at 2 of 3 admit exactly one`, `a past_due tenant gets a payment-required error`, `over the limit returns 429 with Retry-After and a message`, `past_due returns 402`.
 
-Mutation check (row lock guards the race): 
-Removed `FOR UPDATE` from `lockTenant`, ran `npm test`:
+Mutation check (row lock guards the race). Removed `FOR UPDATE` from `lockTenant`, ran `npm test`:
+```
  × concurrent retries of one key create one event
      error: duplicate key value violates unique constraint "usage_events_idem_uq"
  × two concurrent requests at 2 of 3 admit exactly one
      expected [ ... ] to have a length of 1 but got 2
  Tests 2 failed | 19 passed (21)
+```
 Restored `FOR UPDATE`:
+```
  Test Files 3 passed (3)   Tests 21 passed (21)
+```
 
 ## 3. Cost calculation (Probe 5) 
 
@@ -80,21 +83,19 @@ Stripe side (student sandbox): session `status: complete`, `payment_status: paid
 
 ### 4b. Free to Pro via webhook (Probe 3) 
 ```
-Before: /usage "limit":1000 / "limit":100000    tenants: free | active |
+Before: /usage "limit":1000 / "limit":100000     tenants: free | active |
 Action: stripe events resend evt_1URmXDFUUPa66TPpMcY0C0rj
-After:  /usage "limit":50000 / "limit":5000000  tenants: pro | active | cus_VShxMmQzHP8HYh
+After:  /usage "limit":50000 / "limit":5000000   tenants: pro | active | cus_VShxMmQzHP8HYh
 ```
 
-### 4c. Forged signature returns 400 (Probe 4) 
+### 4c. Forged signature returns 400, nothing changes (Probe 4) 
 ```
+Tenant before forged request:  pro | active
 POST /webhooks/stripe  Stripe-Signature: t=1,v1=bad
 HTTP/1.1 400 Bad Request
 {"error":"invalid_signature","message":"Signature verification failed"}
+Tenant after forged request:   pro | active   (unchanged)
 ```
-Tenant unchanged: <Tenant before forged request:  pro | active
-Forged request:                HTTP/1.1 400 Bad Request
-                               {"error":"invalid_signature","message":"Signature verification failed"}
-Tenant after forged request:   pro | active   (unchanged) `SELECT plan_id, status FROM tenants` run right after>
 
 ### 4d. Replay processed once (Probe 4) 
 ```
@@ -105,38 +106,80 @@ Tenant after forged request:   pro | active   (unchanged) `SELECT plan_id, statu
            event_id           |            type
  evt_1URmXDFUUPa66TPpMcY0C0rj | checkout.session.completed
 (1 row)
-
+```
 Server log on the replayed delivery:
+```
 webhook handled { eventId: 'evt_1URmXDFUUPa66TPpMcY0C0rj', type: 'checkout.session.completed', outcome: 'duplicate' }
+```
 
-## 5. Automated test run 
+## 5. Background job (shared requirement 3) 
+
+`src/background/`: nightly reconciliation of tenant plans against Stripe, with retry (exponential backoff), advisory lock, `job_runs` history, and failure alert.
+
+### 5a. Drift repair against the Stripe sandbox
+Setup: demo tenant `00000000-0000-4000-8000-000000000001` (Free) linked to customer `cus_VShxMmQzHP8HYh`, which has an active Pro subscription (simulates a missed checkout webhook).
+```
+$ npm run reconcile
+drift fixed {
+  tenantId: '00000000-0000-4000-8000-000000000001',
+  from: 'free/active',
+  to: 'pro/active'
+}
+reconcile finished { checked: 1, driftFixed: 1 }
+
+ plan_id | status
+---------+--------
+ pro     | active
+
+       job        |  status   | checked | drift_fixed
+------------------+-----------+---------+-------------
+ stripe-reconcile | succeeded |       1 |           1
+```
+
+### 5b. Failure alert
+Run with an invalid key (inline for one run only, never stored):
+```
+$ STRIPE_SECRET_KEY=sk_test_invalid npm run reconcile
+JOB ALERT {
+  job: 'stripe-reconcile',
+  message: 'Invalid API Key provided: sk_test_***alid'
+}
+reconcile failed: Invalid API Key provided: sk_test_***alid
+exit code: 1
+```
+Failed run recorded: <PASTE output of `SELECT job, status, left(error, 60) AS error FROM job_runs ORDER BY started_at DESC LIMIT 3`>
+
+### 5c. Automated
+`reconcile.test.ts`: `deriveTenantState` precedence, missed deleted webhook (Pro to Free), missed checkout webhook (Free to Pro), already in sync (no-op), other prices ignored, failed run recorded and alert sent, `withRetry` (retries then succeeds, no retry on fatal, stops at limit), `msUntilNext`.
+
+## 6. Automated test run 
 ```
 $ npm test
- ✓ src/domain/pricing.test.ts (7 tests)
- ✓ src/services/meterService.test.ts (8 tests)
- ✓ src/http/app.test.ts (6 tests)
- Test Files  3 passed (3)
-      Tests  21 passed (21)
+ Test Files  4 passed (4)
+      Tests  32 passed (32)
 ```
 
-## 6. Shared requirements 
+## 7. Shared requirements
 
 | # | Requirement | Proof |
 |---|---|---|
-| 1 | Layered architecture | `http/` → `services/` → `repositories/` → Postgres |
+| 1 | Layered architecture | `http/` → `services/` → `repositories/` → Postgres; no Express in services, no SQL in routes |
 | 2 | Validation at boundary | `missing headers return 400, never 500`, `unknown tenant returns 404` |
-| 3 | Background job, retries, failure alert | PENDING |
-| 4 | Persistence, migrations, indexes, isolation | `migrations/001_init.sql`, `UNIQUE (tenant_id, idempotency_key)`, `usage_events_rollup_idx` |
+| 3 | Background job, retries, failure alert | Section 5 |
+| 4 | Persistence, migrations, indexes, isolation | `migrations/001_init.sql`, `002_job_runs.sql`, `UNIQUE (tenant_id, idempotency_key)`, `usage_events_rollup_idx` |
 | 5 | Idempotency | Sections 1 and 4d |
-| 6 | Secrets clean | `git log --all -- .env`: <PASTE output, should be empty> |
+| 6 | Secrets clean | `git log --all --oneline -- .env` printed nothing; `git check-ignore .env` printed `.env` |
 | 7 | AI cost tracked | Tokens are simulated; cost stored per event in `cost_micros` |
 
-## 7. Submission pack ⏳
-Fresh-clone proof (docker compose down -v, up -d, pg_isready loop):
+## 8. Submission pack 
+
+Fresh-clone proof (`docker compose down -v`, `up -d`, wait for Postgres):
+```
 $ npm run migrate  -> applied 001_init.sql
 $ npm run seed     -> seeded: pro plan linked to price_1URVPh...; demo tenant: 00000000-0000-4000-8000-000000000001
 $ GET /usage       -> {"status":"active", ... "apiCalls":{"used":0,"limit":1000,...}}
+```
 
-- README, diagram, limitations: PENDING
-- `capstone.yaml`: PENDING
-- `npm run migrate` and `npm run seed`: PENDING
+- `npm run migrate` and `npm run seed`: (above)
+- README, diagram, limitations: <confirm saved>
+- `capstone.yaml`: <confirm saved>
